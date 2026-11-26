@@ -91,12 +91,53 @@ static const struct snd_pcm_hw_constraint_list fsl_sai_rate_constraints = {
 static void fsl_sai_reset(struct fsl_sai *sai)
 {
 	unsigned int ofs = sai->soc_data->reg_offset;
-	regmap_write(sai->regmap, FSL_SAI_TCSR(ofs), FSL_SAI_CSR_SR);
-	regmap_write(sai->regmap, FSL_SAI_RCSR(ofs), FSL_SAI_CSR_SR);
+	u32 csr;
+
+	/*
+	 * Assert software reset on both directions. Use
+	 * regmap_update_bits() instead of regmap_write() so that
+	 * only the SR bit is touched; a full-register write would
+	 * clear live control bits such as TERE (the MCLK output gate
+	 * on i.MX8MP) and BCE (bit clock enable).
+	 */
+	regmap_update_bits(sai->regmap, FSL_SAI_TCSR(ofs),
+			   FSL_SAI_CSR_SR, FSL_SAI_CSR_SR);
+	regmap_update_bits(sai->regmap, FSL_SAI_RCSR(ofs),
+			   FSL_SAI_CSR_SR, FSL_SAI_CSR_SR);
+
 	usleep_range(1000, 2000);
-	regmap_write(sai->regmap, FSL_SAI_TCSR(ofs), 0);
-	regmap_write(sai->regmap, FSL_SAI_RCSR(ofs), 0);
+
+	/*
+	 * Clear SR to finish the reset. The clear is only latched by
+	 * the SAI's functional clock domain; if the clear is lost
+	 * (e.g. functional clock gated after a warm reboot), the SAI
+	 * stays in software reset and MCLK output dies. Verify and
+	 * retry so the function is self-healing in any caller context.
+	 */
+	regmap_update_bits(sai->regmap, FSL_SAI_TCSR(ofs),
+			   FSL_SAI_CSR_SR, 0);
+	regmap_update_bits(sai->regmap, FSL_SAI_RCSR(ofs),
+			   FSL_SAI_CSR_SR, 0);
+
+	if (regmap_read(sai->regmap, FSL_SAI_TCSR(ofs), &csr) == 0 &&
+	    (csr & FSL_SAI_CSR_SR)) {
+		dev_warn(&sai->pdev->dev,
+			 "SAI Tx stuck in software reset (TCSR=0x%08x), retrying\n",
+			 csr);
+		regmap_update_bits(sai->regmap, FSL_SAI_TCSR(ofs),
+				   FSL_SAI_CSR_SR, 0);
+	}
+
+	if (regmap_read(sai->regmap, FSL_SAI_RCSR(ofs), &csr) == 0 &&
+	    (csr & FSL_SAI_CSR_SR)) {
+		dev_warn(&sai->pdev->dev,
+			 "SAI Rx stuck in software reset (RCSR=0x%08x), retrying\n",
+			 csr);
+		regmap_update_bits(sai->regmap, FSL_SAI_RCSR(ofs),
+				   FSL_SAI_CSR_SR, 0);
+	}
 }
+
 
 /**
  * fsl_sai_dir_is_synced - Check if stream is synced by the opposite stream
@@ -1583,6 +1624,11 @@ static int fsl_sai_probe(struct platform_device *pdev)
 		ret = of_property_read_string(np, "clock-output-names", &clk_name);
 		if (ret < 0)
 			dev_warn(&pdev->dev, "Failed to read clock names (%d)\n", ret);
+
+		/* Ensure functional clock is running before reset, otherwise
+		 * the SR clear is lost after a warm reboot */
+		clk_prepare_enable(sai->bus_clk);
+		clk_prepare_enable(sai->mclk_clk[1]);
 
 		fsl_sai_reset(sai);
 		/* Turn on transmitter to enable clock output */
